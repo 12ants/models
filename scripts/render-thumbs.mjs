@@ -13,7 +13,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { models } from "../src/models.js";
 
-const BASE = process.env.BASE_URL || "http://localhost:5173";
+const BASE = process.env.BASE_URL || "http://localhost:3000";
 const LAUNCH_ARGS = ["--no-sandbox", "--use-angle=swiftshader", "--enable-unsafe-swiftshader"];
 
 /**

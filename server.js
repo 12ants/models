@@ -8,7 +8,7 @@ import { createReadStream, existsSync, statSync } from "node:fs";
 import { extname, join, normalize, resolve } from "node:path";
 
 const root = resolve(import.meta.dirname);
-const port = Number(process.env.PORT) || 5173;
+const port = Number(process.env.PORT) || 3000;
 
 const types = {
   ".html": "text/html; charset=utf-8",
@@ -74,6 +74,6 @@ server.on("error", (err) => {
   throw err;
 });
 
-server.listen(port, () => {
-  console.log(`\n  Model Vault\n  http://localhost:${port}\n`);
+server.listen(port, "0.0.0.0", () => {
+  console.log(`\n  Model Vault\n  http://0.0.0.0:${port}\n`);
 });
