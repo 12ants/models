@@ -4,7 +4,9 @@ import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { DRACOLoader } from "three/addons/loaders/DRACOLoader.js";
 import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 import { MeshoptDecoder } from "three/addons/libs/meshopt_decoder.module.js";
+import { clone as cloneSkeleton } from "three/addons/utils/SkeletonUtils.js";
 import { models, categories } from "./models.js";
+import { createEditor } from "./editor.js";
 
 /* ------------------------------------------------------------------ setup */
 
@@ -33,6 +35,8 @@ const state = {
   scrubbing: false,
   loadToken: 0,
   bounds: null,
+  currentGltf: null,
+  currentScene: null,
 };
 
 const el = {
@@ -489,11 +493,30 @@ function frameModel() {
   controls.update();
 }
 
+function cloneSceneMaterials(root) {
+  const map = new Map();
+  root.traverse((o) => {
+    if (!o.isMesh || !o.material) return;
+    const swap = (m) => {
+      if (!m) return m;
+      if (!map.has(m)) map.set(m, m.clone());
+      return map.get(m);
+    };
+    o.material = Array.isArray(o.material) ? o.material.map(swap) : swap(o.material);
+  });
+}
+
 function showModel(gltf, entry) {
   clearModel();
 
-  const root = gltf.scene || gltf.scenes?.[0];
-  if (!root) throw new Error("The file has no scene to display.");
+  const sourceRoot = gltf.scene || gltf.scenes?.[0];
+  if (!sourceRoot) throw new Error("The file has no scene to display.");
+
+  const root = THUMB_MODE ? sourceRoot : cloneSkeleton(sourceRoot);
+  if (!THUMB_MODE) cloneSceneMaterials(root);
+
+  state.currentGltf = gltf;
+  state.currentScene = root;
 
   configureShadows(root);
   modelRoot.add(root);
@@ -528,7 +551,11 @@ function showModel(gltf, entry) {
 
   applyWireframe();
   updateStats(root, entry);
-  setupAnimations(gltf, entry);
+  setupAnimations(gltf, root, entry);
+
+  if (!THUMB_MODE) {
+    editor.onModelLoaded({ root, gltf, entry, bounds: state.bounds });
+  }
 
   if (THUMB_MODE) {
     // a nicer three-quarter angle for the sidebar thumbnails
@@ -557,7 +584,7 @@ function showModel(gltf, entry) {
 
 /* ------------------------------------------------------------------ stats */
 
-function updateStats(root, entry) {
+function updateStats(root, entry, estimatedBytes = null) {
   let tris = 0;
   let verts = 0;
   let meshes = 0;
@@ -572,7 +599,7 @@ function updateStats(root, entry) {
 
   root.traverse((o) => {
     if (o.isBone) bones++;
-    if (!o.isMesh) return;
+    if (!o.isMesh || !o.visible) return;
     meshes++;
     const geo = o.geometry;
     const pos = geo?.attributes?.position;
@@ -594,24 +621,38 @@ function updateStats(root, entry) {
   el.statMats.textContent = nf.format(materials.size);
   el.statTex.textContent = nf.format(textures.size);
   el.statBones.textContent = bones ? nf.format(bones) : "—";
-  el.statSize.textContent = formatBytes(entry?.bytes ?? 0);
+  el.statSize.textContent = formatBytes(estimatedBytes ?? entry?.bytes ?? 0);
   el.statClips.textContent = nf.format(entry?.clips ?? 0);
   el.stats.hidden = THUMB_MODE;
-
-  const anims = entry?.clips ?? 0;
-  el.statClips.textContent = nf.format(anims);
 }
 
 /* -------------------------------------------------------------- animation */
 
-function setupAnimations(gltf, entry) {
-  if (!gltf.animations?.length) {
+function setupAnimations(gltf, root, entry) {
+  setAnimations(gltf.animations || [], { selectIndex: 0, play: state.playing });
+}
+
+function setAnimations(clips, { selectIndex = 0, play = true } = {}) {
+  const root = state.currentScene;
+  if (state.action) {
+    state.action.stop();
+    state.action = null;
+  }
+  if (state.mixer) {
+    state.mixer.stopAllAction();
+    if (root) state.mixer.uncacheRoot(root);
+    state.mixer = null;
+  }
+  state.actions = [];
+
+  if (!root || !clips?.length) {
     el.animPanel.hidden = true;
+    el.statClips.textContent = "0";
     return;
   }
 
-  state.mixer = new THREE.AnimationMixer(gltf.scene);
-  state.actions = gltf.animations.map((clip, i) => {
+  state.mixer = new THREE.AnimationMixer(root);
+  state.actions = clips.map((clip) => {
     const action = state.mixer.clipAction(clip);
     action.loop = THREE.LoopRepeat;
     action.clampWhenFinished = false;
@@ -619,23 +660,38 @@ function setupAnimations(gltf, entry) {
     return action;
   });
 
-  el.clipSelect.innerHTML = gltf.animations
+  el.clipSelect.innerHTML = clips
     .map((clip, i) => {
       const name = clip.name?.trim() || `Clip ${i + 1}`;
       return `<option value="${i}">${esc(name)}</option>`;
     })
     .join("");
-  el.clipWrap.style.visibility = gltf.animations.length > 1 ? "visible" : "hidden";
+  el.clipWrap.style.visibility = clips.length > 1 ? "visible" : "hidden";
 
   state.speed = parseFloat(el.speedSelect.value) || 1;
   state.mixer.timeScale = state.speed;
 
-  selectClip(0);
+  const idx = THREE.MathUtils.clamp(selectIndex, 0, clips.length - 1);
+  setPlaying(play);
+  selectClip(idx);
   el.animPanel.hidden = THUMB_MODE;
   el.animPanel.style.display = "";
+  el.statClips.textContent = nf.format(clips.length);
 
-  // duration of the selected clip
   updateTimelineUI(true);
+}
+
+function seekAnimation(clipIndex, time, { pause = true } = {}) {
+  if (pause) setPlaying(false);
+  if (clipIndex >= 0 && clipIndex < state.actions.length && state.clipIndex !== clipIndex) {
+    selectClip(clipIndex);
+  }
+  if (state.action && state.mixer) {
+    const dur = state.action.getClip().duration || 0;
+    state.action.time = THREE.MathUtils.clamp(time, 0, dur);
+    state.mixer.update(0);
+    updateTimelineUI(true);
+  }
 }
 
 function selectClip(index) {
@@ -882,6 +938,10 @@ el.btnFull.addEventListener("click", async () => {
 el.btnDownload.addEventListener("click", () => {
   const entry = state.active;
   if (!entry) return;
+  if (editor?.hasEdits()) {
+    editor.exportGLB();
+    return;
+  }
   const url = entry.objectUrl || entry.file;
   const a = document.createElement("a");
   a.href = url;
@@ -990,6 +1050,7 @@ document.addEventListener("keydown", (e) => {
     closeNav();
     return;
   }
+  if (editor?.handleKeyDown(e)) return;
   if (typing) return;
   if (e.code === "Space" && tag === "BUTTON") return;
 
@@ -1042,6 +1103,7 @@ renderer.setAnimationLoop(() => {
     state.mixer.update(dt);
   }
   if (state.action) updateTimelineUI();
+  editor?.onFrame?.();
 
   controls.update();
   renderer.render(scene, camera);
@@ -1085,7 +1147,30 @@ function boot() {
   selectModel(initial, { initial: true });
 }
 
+const editor = THUMB_MODE
+  ? null
+  : createEditor({
+      scene,
+      camera,
+      controls,
+      renderer,
+      canvas,
+      modelRoot,
+      keyLight: key,
+      hemiLight: hemi,
+      toast,
+      nf,
+      formatBytes,
+      applyWireframe,
+      onStatsChange: (root, entry, estimatedBytes) => updateStats(root, entry, estimatedBytes),
+      onAnimationsChange: (clips, opts) => setAnimations(clips, opts),
+      onSeekAnimation: (clipIndex, time, opts) => seekAnimation(clipIndex, time, opts),
+      onResetModel: () => {
+        if (state.currentGltf && state.active) showModel(state.currentGltf, state.active);
+      },
+    });
+
 boot();
 
 // handy for debugging / automated checks
-window.__MODEL_VAULT__ = { THREE, state, scene, camera, controls, renderer, selectModel, modelRoot, computeFocusBox };
+window.__MODEL_VAULT__ = { THREE, state, scene, camera, controls, renderer, selectModel, modelRoot, computeFocusBox, editor };
